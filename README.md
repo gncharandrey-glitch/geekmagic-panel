@@ -23,10 +23,12 @@ world:
 
 ## Live preview
 
-Open [`preview.html`](preview.html) in any browser — it is a pixel-exact
-emulation of the render lambda (the same constants, formulas and colour
-math, 1 canvas pixel = 1 device pixel). Sliders let you scrub time, date,
-weather condition and cloud cover to see every scene the device can draw.
+**[Open the live preview](https://gncharandrey-glitch.github.io/geekmagic-panel/preview.html)** —
+it is a pixel-exact emulation of the render lambda (the same constants,
+formulas and colour math, 1 canvas pixel = 1 device pixel). Sliders let you
+scrub time, date, weather condition and cloud cover to see every scene the
+device can draw. The page is served by GitHub Pages from this repository, so
+it stays in sync with the code.
 
 ## Requirements
 
@@ -84,7 +86,7 @@ panel falls back to 08:10 / 16:20 until the API connects.
 | File            | Purpose                                          |
 |-----------------|--------------------------------------------------|
 | `geekmagic.yaml`| ESPHome configuration (flash this)               |
-| `preview.html`  | Browser preview of the screen, pixel-exact       |
+| [`preview.html`](https://gncharandrey-glitch.github.io/geekmagic-panel/preview.html) | Browser preview of the screen, pixel-exact (live) |
 | `README.md`     | This file                                        |
 
 ## License
