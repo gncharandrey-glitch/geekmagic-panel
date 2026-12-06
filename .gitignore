@@ -1,0 +1,9 @@
+# ESPHome
+.esphome/
+*.pio/
+secrets.yaml
+secrets/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

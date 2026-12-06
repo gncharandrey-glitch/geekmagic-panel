@@ -1,0 +1,602 @@
+# ============================================================================
+# GeekMagic Weather Panel - ESPHome configuration
+# ----------------------------------------------------------------------------
+# Animated landscape scene for a GeekMagic clock (ESP8266 / ESP12E) with a
+# 240x240 ST7789 SPI display:
+#   - sun/moon travels along an arc from sunrise to sunset (data from HA sun.sun)
+#   - sky colour follows the real solar elevation (day / sunset / night)
+#   - seasonal ground and tree colours (spring/summer/autumn/winter)
+#   - animated snow (7x7 pixel flake mask) and slanted rain
+#   - analog clock with triangular hands, date, temperature, HA status LED
+#
+# Tested with ESPHome 2026.8.x.
+# Open preview.html in a browser to see exactly what the screen will show.
+# ============================================================================
+
+esphome:
+  name: geekmagic
+  friendly_name: GeekMagic
+  on_boot:
+    priority: -100
+    then:
+      - delay: 20s
+      - component.update: disp
+
+esp8266:
+  board: esp12e
+
+substitutions:
+  # The only manual settings: your UTC offset in SECONDS and the weather
+  # entity id. HA always reports next_rising/next_setting in UTC, so the
+  # civil offset is applied in the render lambda, not by the time component.
+  utc_offset_sec: "32400"   # UTC+9 (example); remove DST complications: no DST in RU
+  weather_entity: "weather.forecast_home_assistant"
+
+api:
+  reboot_timeout: 5min
+  on_client_connected:
+    - lambda: 'id(ha_online) = true;'
+  on_client_disconnected:
+    - lambda: 'id(ha_online) = false;'
+
+ota:
+  - platform: esphome
+
+wifi:
+  reboot_timeout: 5min
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "GeekMagic Fallback"
+    password: "fallback_password"
+
+captive_portal:
+
+logger:
+  baud_rate: 0
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: font_temp_small
+    size: 28
+    glyphs: '+-0123456789°C '
+  - file: "gfonts://Roboto"
+    id: font_date
+    size: 25
+    glyphs: '0123456789. •БВСПНТРЧ'
+
+globals:
+  - id: ha_online
+    type: bool
+    initial_value: 'false'
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: "UTC0"   # now() is UTC; the civil offset is applied via utc_offset_sec
+    on_time_sync:
+      then:
+        - lambda: 'id(ha_online) = true;'
+    # Once a minute: refresh so the clock hands stay current
+    on_time:
+      - seconds: 0
+        then:
+          - component.update: disp
+
+# --- Sun ---
+# Solar elevation comes from HA (sun.sun, attribute elevation); HA computes it
+# from ITS OWN configured location. The ESP never stores lat/lon.
+# next_rising/next_setting are ALWAYS returned in UTC, which is why the civil
+# offset is a constant (utc_offset_sec) instead of parsing the string suffix.
+
+text_sensor:
+  # Weather condition drives the rain/snow animation; a rare change -> redraw here
+  - platform: homeassistant
+    id: weather_condition
+    entity_id: "${weather_entity}"
+    internal: true
+    on_value:
+      then:
+        - component.update: disp
+  # Rarely-changing values do NOT trigger extra redraws: the frame refreshes
+  # on the next 1 s interval tick anyway. Fewer unscheduled frames = fewer
+  # load spikes on the main loop (important on ESP8266, a frame takes ~650 ms).
+  - platform: homeassistant
+    id: sun_rising
+    entity_id: sun.sun
+    attribute: next_rising
+    internal: true
+  - platform: homeassistant
+    id: sun_setting
+    entity_id: sun.sun
+    attribute: next_setting
+    internal: true
+
+sensor:
+  # Solar elevation: attribute of sun.sun, computed by HA
+  - platform: homeassistant
+    id: sun_elevation
+    entity_id: sun.sun
+    attribute: elevation
+    internal: true
+  # Cloud cover in %: direct attribute of the weather entity
+  - platform: homeassistant
+    id: cloud_cover
+    entity_id: "${weather_entity}"
+    attribute: cloud_coverage
+    internal: true
+  - platform: homeassistant
+    id: weather_temp
+    entity_id: "${weather_entity}"
+    attribute: temperature
+    internal: true
+  # Wi-Fi signal: its graph in HA shows whether/when the link drops
+  - platform: wifi_signal
+    name: "GeekMagic RSSI"
+    update_interval: 60s
+
+spi:
+  clk_pin: GPIO14
+  mosi_pin: GPIO13
+  interface: hardware
+
+output:
+  - platform: esp8266_pwm
+    pin: GPIO05
+    frequency: 1000 Hz
+    id: pwm_backlight
+    inverted: true
+
+light:
+  - platform: monochromatic
+    output: pwm_backlight
+    name: "Display backlight"
+    restore_mode: ALWAYS_ON
+
+# Precipitation: animated snow (mask embedded in the lambda) for
+# snowy / snowy-rainy, animated slanted rain for
+# rainy / pouring / hail / lightning(-rainy).
+interval:
+  # Every minute: memory monitor. The free-heap graph in HA tells heap
+  # leaks/fragmentation apart from network problems.
+  - interval: 60s
+    then:
+      - lambda: |-
+          ESP_LOGD("monitor", "free_heap=%u uptime=%us",
+                   ESP.getFreeHeap(), (unsigned)(millis() / 1000));
+  # 1 s tick, but ONLY when time is already synchronised: while the API is
+  # not connected we do not burn the loop on redrawing an identical frame,
+  # and the CPU stays free for Wi-Fi/API.
+  - interval: 1000ms
+    then:
+      - if:
+          condition:
+            lambda: 'return id(ha_time).now().is_valid();'
+          then:
+            - component.update: disp
+
+display:
+  - platform: mipi_spi
+    model: ST7789V
+    dc_pin: GPIO00
+    reset_pin: GPIO02
+    dimensions:
+      width: 240
+      height: 240
+    color_depth: 16
+    spi_mode: mode3
+    data_rate: 20MHz
+    invert_colors: true
+    buffer_size: 12.5%
+    update_interval: never
+    auto_clear_enabled: false
+    id: disp
+    lambda: |-
+      auto now = id(ha_time).now();
+      bool tv = now.is_valid();
+
+      // ---- Civil time offset ----
+      // HA returns next_rising/next_setting ALWAYS in UTC (suffix "+00:00"/Z),
+      // regardless of the HA timezone. So the offset is our own constant:
+      const int tz_off = ${utc_offset_sec};
+
+      // Local date/time: epoch UTC + offset -> rebuild via gmtime
+      time_t le = tv ? (time_t)now.timestamp + tz_off : 0;
+      struct tm lt{};
+      if (tv) gmtime_r(&le, &lt);
+      int month = tv ? lt.tm_mon + 1 : 1;
+      int now_sod = tv ? (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec) : 43200;
+
+      // Parse the ISO sunrise/sunset string (UTC form: "...T..:..:..+00:00" or "...Z")
+      // into local seconds of day: subtract the string offset (0 for UTC), add ours.
+      auto local_sod_of = [&](const std::string &s, int def) -> int {
+        if (s.size() < 19) return def;
+        size_t tpos = s.find('T');
+        if (tpos == std::string::npos) return def;
+        int hh = 0, mm = 0, ss = 0;
+        if (sscanf(s.c_str() + tpos + 1, "%2d:%2d:%2d", &hh, &mm, &ss) != 3) return def;
+        int off = 0;
+        if (s.find('Z', tpos) == std::string::npos && s.find('z', tpos) == std::string::npos) {
+          size_t opos = s.find('+', tpos);
+          size_t npos = s.find('-', tpos);
+          if (opos != std::string::npos || npos != std::string::npos) {
+            const char *op = s.c_str() + (opos != std::string::npos ? opos : npos);
+            int oh = 0, om = 0, sign = (*op == '-') ? -1 : 1;
+            if (sscanf(op + 1, "%2d:%2d", &oh, &om) == 2) off = sign * (oh * 3600 + om * 60);
+          }
+        }
+        int local_sod = (hh * 3600 + mm * 60 + ss) - off + tz_off;
+        local_sod %= 86400;
+        if (local_sod < 0) local_sod += 86400;
+        return local_sod;
+      };
+      int rise_s = local_sod_of(id(sun_rising).has_state() ? id(sun_rising).state : "", 8 * 3600 + 10 * 60);
+      int set_s  = local_sod_of(id(sun_setting).has_state() ? id(sun_setting).state : "", 16 * 3600 + 20 * 60);
+
+      // ---- Day/night: by the sunrise-sunset window, not by solar elevation.
+      // This way boot frames (before the elevation sensor arrives) are correct.
+      bool is_day;
+      if (rise_s < set_s) is_day = (now_sod >= rise_s && now_sod < set_s);
+      else is_day = (now_sod >= rise_s || now_sod < set_s);  // day across midnight (edge case)
+
+      // Real elevation is used only for sky colour and ground dimming.
+      float elev = id(sun_elevation).has_state() && !isnan(id(sun_elevation).state)
+                   ? id(sun_elevation).state : (is_day ? 20.0f : -30.0f);
+
+      // ---- Arc progress of the luminary ----
+      // One arc (half-ellipse above the horizon); only the speed changes:
+      // the sun crosses it during daylight, the moon during the remaining night.
+      const int H = 110;        // arc height above the horizon, px
+      const int MARGIN = 30;    // side margins so the luminary is not clipped
+
+      float p = 0.5f;           // arc progress 0..1
+      if (tv) {
+        if (is_day) {
+          float dur = set_s - rise_s; if (dur <= 0) dur += 86400;
+          p = (now_sod - rise_s) / dur;
+        } else {
+          // Night from sunset to the next sunrise (in seconds-of-day terms)
+          float n_start = set_s, n_end = rise_s;
+          if (now_sod >= set_s) {
+            if (rise_s <= now_sod) n_end += 86400;   // evening: sunrise is tomorrow
+          } else {
+            n_start -= 86400;                        // early morning: sunset was yesterday
+          }
+          float dur = n_end - n_start; if (dur <= 0) dur += 86400;
+          p = (now_sod - n_start) / dur;
+        }
+        if (p < 0) p = 0;
+        if (p > 1) p = 1;
+      }
+
+      // The luminary radius is needed before drawing: at the arc edges it must
+      // sink below the horizon entirely, not only by half a body
+      int lum_rad = is_day ? 30 : 22;
+      int drop = lum_rad + 2;   // how far the centre sinks below the horizon at the edges
+      int lum_x = MARGIN + (int)(p * (240 - 2 * MARGIN));
+      int lum_y = 180 + drop - (int)((H + drop) * sinf(p * M_PI));
+
+      // ---- Colour interpolation ----
+      auto mixc = [](Color c1, Color c2, float t) {
+        if (t < 0) t = 0; if (t > 1) t = 1;
+        return Color((int)(c1.red   + (c2.red   - c1.red)   * t),
+                     (int)(c1.green + (c2.green - c1.green) * t),
+                     (int)(c1.blue  + (c2.blue  - c1.blue)  * t));
+      };
+
+      // ---- Snowflake mask 7x7 ----
+      // Embedded in code: the firmware does not depend on files in the config dir.
+      static const uint8_t FLAKE[7][7] = {
+        {0,0,0,1,0,0,0},
+        {0,1,0,1,0,1,0},
+        {0,0,1,1,1,0,0},
+        {1,1,1,0,1,1,1},
+        {0,0,1,1,1,0,0},
+        {0,1,0,1,0,1,0},
+        {0,0,0,1,0,0,0}};
+      // cx, cy - snowflake centre
+      auto draw_flake = [&](int cx, int cy, Color col) {
+        for (int fr = 0; fr < 7; fr++)
+          for (int fc = 0; fc < 7; fc++)
+            if (FLAKE[fr][fc])
+              it.filled_rectangle(cx - 3 + fc, cy - 3 + fr, 1, 1, col);
+      };
+
+      // ---- Sky colour by REAL solar elevation ----
+      // >10 deg - day; 0..10 deg - orange -> blue; 0..-18 deg - orange -> black; below - night
+      Color c_day    = Color(91, 168, 217);
+      Color c_sunset = Color(255, 140, 50);
+      Color c_night  = Color(8, 10, 18);
+      Color sky_color;
+      if (elev >= 10) {
+        sky_color = c_day;
+      } else if (elev >= 0) {
+        sky_color = mixc(c_sunset, c_day, elev / 10.0f);
+      } else {
+        float t = -elev / 18.0f;
+        if (t > 1) t = 1;
+        sky_color = mixc(c_sunset, c_night, t);
+      }
+
+      // ---- 1. Sky ----
+      it.fill(sky_color);
+
+      // ---- Precipitation flags and intensity (mm/h) straight from the condition ----
+      bool snowing = false, raining = false;
+      float mm = 0.0f;
+      if (id(weather_condition).has_state()) {
+        std::string wc = id(weather_condition).state;
+        if (wc == "snowy")            { snowing = true; mm = 0.5f; }
+        else if (wc == "snowy-rainy") { snowing = true; mm = 1.0f; }   // wet snow - a bit denser
+        else if (wc == "rainy")       { raining = true; mm = 0.7f; }
+        else if (wc == "pouring")     { raining = true; mm = 8.0f; }
+        else if (wc == "hail")        { raining = true; mm = 5.0f; }   // hail rendered as a downpour
+        else if (wc == "lightning" || wc == "lightning-rainy") { raining = true; mm = 4.0f; }
+      }
+      bool precip = snowing || raining;
+      float cover = -1.0f;
+
+      // Stars: only in deep night AND without precipitation (simplified frame while animating)
+      if (elev < -12 && !precip) {
+        for (int i = 0; i < 18; i++) {
+          int sx = (i * 43 + 17) % 234;
+          int sy = 4 + (i * 67 + 31) % 150;
+          if (sy < 178) it.filled_rectangle(sx, sy, 1, 1, Color(215, 225, 255));
+        }
+      }
+
+      // ---- 2. Luminary: sun (day) or moon (night) ----
+      // Drawn BEFORE the ground -> it can sink below the horizon at the edges
+      if (is_day) {
+        int r = lum_rad;
+        it.filled_circle(lum_x, lum_y, r, Color(255, 179, 71));
+        it.filled_circle(lum_x, lum_y, (int)(r * 0.7f), Color(255, 224, 102));
+        Color ray_c = Color(255, 179, 71);
+        for (int a = 0; !precip && a < 8; a++) {  // rays hidden during precipitation
+          float ang = a * M_PI / 4;
+          it.line(lum_x + (int)(sinf(ang) * (r + 4)), lum_y - (int)(cosf(ang) * (r + 4)),
+                  lum_x + (int)(sinf(ang) * (r + 11)), lum_y - (int)(cosf(ang) * (r + 11)), ray_c);
+        }
+      } else {
+        int r = lum_rad;
+        it.filled_circle(lum_x, lum_y, r, Color(230, 232, 240));
+        it.filled_circle(lum_x - 7, lum_y - 5, 4, Color(176, 184, 200));
+        it.filled_circle(lum_x + 6, lum_y + 2, 3, Color(176, 184, 200));
+        it.filled_circle(lum_x - 2, lum_y + 8, 3, Color(176, 184, 200));
+      }
+
+      // ---- 3. Cloud: size follows cloud cover (%), colour darkens with precipitation ----
+      float cover_eff = cover;
+      if (cover_eff < 0) {
+        // Fallback without a cloud-cover sensor: approximate from the condition
+        if (id(weather_condition).has_state()) {
+          std::string cond = id(weather_condition).state;
+          if (cond == "partlycloudy") cover_eff = 40;
+          else if (cond == "cloudy") cover_eff = 90;
+          else if (snowing || raining || cond == "fog") cover_eff = 95;
+        }
+      }
+      bool cloudy = (cover_eff >= 15.0f);
+      if (cloudy) {
+        // The cloud is static: it does not wander along the arc with the luminary
+        const int cl_x = 75, cl_y = 55;
+        int cr = 16 + (int)(cover_eff * 0.5f); if (cr > 66) cr = 66;
+        Color cloud_c = is_day ? Color(200, 212, 224) : Color(60, 66, 84);
+        if (precip) {
+          float dk = mm / 8.0f; if (dk > 1) dk = 1;   // heavy precipitation - dark cloud
+          cloud_c = mixc(cloud_c, Color(56, 60, 72), dk);
+        }
+        it.filled_circle(cl_x, cl_y, (int)(cr * 0.6f), cloud_c);
+        it.filled_circle(cl_x + (int)(cr * 0.7f), cl_y - (int)(cr * 0.2f), (int)(cr * 0.55f), cloud_c);
+        it.filled_circle(cl_x - (int)(cr * 0.7f), cl_y - (int)(cr * 0.1f), (int)(cr * 0.5f), cloud_c);
+        it.filled_circle(cl_x + (int)(cr * 0.3f), cl_y - (int)(cr * 0.5f), (int)(cr * 0.45f), cloud_c);
+      }
+
+      // ---- 4. Ground: drawn AFTER the luminary (sinking below the horizon) ----
+      Color ground_color;
+      if (month >= 3 && month <= 5) ground_color = Color(139, 195, 74);
+      else if (month >= 6 && month <= 8) ground_color = Color(76, 175, 80);
+      else if (month >= 9 && month <= 11) ground_color = Color(230, 180, 34);
+      else ground_color = Color(170, 204, 255);
+
+      Color leaf_c;
+      if (month >= 9 && month <= 11) leaf_c = Color(212, 140, 44);
+      else if (month == 12 || month <= 2) leaf_c = Color(176, 196, 222);
+      else leaf_c = Color(46, 125, 50);
+
+      // At night the ground and foliage are dimmed
+      float dark_k = 1.0f;
+      if (elev < -6) dark_k = 0.25f;
+      else if (elev < 0) dark_k = 0.25f + (1.0f + elev / 6.0f) * 0.75f;
+      ground_color = Color((int)(ground_color.red * dark_k),
+                           (int)(ground_color.green * dark_k),
+                           (int)(ground_color.blue * dark_k));
+      leaf_c = Color((int)(leaf_c.red * dark_k),
+                     (int)(leaf_c.green * dark_k),
+                     (int)(leaf_c.blue * dark_k));
+
+      it.filled_rectangle(0, 180, 240, 60, ground_color);
+
+      // ---- 5. Tree on the right ----
+      const int tree_x = 230, tree_h = 71, tree_w = 50;
+      int trunk_w = (int)(tree_w * 0.18f); if (trunk_w < 5) trunk_w = 5;
+      int trunk_h = (int)(tree_h * 0.45f);
+      it.filled_rectangle(tree_x - trunk_w / 2, 180 - trunk_h, trunk_w, trunk_h, Color(107, 76, 43));
+
+      int crown_cy1 = 180 - trunk_h - (int)(tree_h * 0.2f);
+      int crown_cy2 = 180 - trunk_h - (int)(tree_h * 0.1f);
+      int crown_cy3 = 180 - trunk_h - (int)(tree_h * 0.45f);
+      it.filled_circle(tree_x, crown_cy1, (int)(tree_w * 0.5f), leaf_c);
+      it.filled_circle(tree_x - (int)(tree_w * 0.4f), crown_cy2, (int)(tree_w * 0.4f), leaf_c);
+      it.filled_circle(tree_x + (int)(tree_w * 0.4f), crown_cy2, (int)(tree_w * 0.4f), leaf_c);
+      it.filled_circle(tree_x, crown_cy3, (int)(tree_w * 0.45f), leaf_c);
+
+      // ---- 5b. Precipitation: animated snow (mask embedded in code) and slanted rain ----
+      if (snowing) {
+        // Snowflakes: motion by elapsed time (px/s), not by ticks
+        static float sn_xf[26], sn_yf[26], sn_vx[26], sn_vy[26];
+        static bool sn_init = false;
+        static uint32_t sn_last_ms = 0;
+        if (!sn_init) {
+          for (int i = 0; i < 26; i++) {
+            sn_xf[i] = random(2, 236);
+            sn_yf[i] = 60 + random(0, 116);
+            sn_vy[i] = (i < 6) ? 10.0f : 5.0f;                       // foreground falls faster
+            sn_vx[i] = (random(0, 2) ? 1 : -1) * (4 + random(0, 8));  // sideways drift
+          }
+          sn_init = true; sn_last_ms = millis();
+        }
+        float dt = (millis() - sn_last_ms) / 1000.0f;
+        if (dt > 1.0f) dt = 0.05f;  // guard against a jump after idle time
+        sn_last_ms = millis();
+        int n_sn = 10 + (int)(mm * 14); if (n_sn > 26) n_sn = 26;
+        for (int i = 0; i < n_sn; i++) {
+          sn_xf[i] += sn_vx[i] * dt;
+          sn_yf[i] += sn_vy[i] * dt;
+          if (sn_xf[i] < -3) sn_xf[i] = 236; else if (sn_xf[i] > 236) sn_xf[i] = -3;
+          if (sn_yf[i] > 176) { sn_yf[i] = 60 + random(0, 12); sn_xf[i] = random(2, 236); }
+          // Fast flakes (speed 10) - foreground, white; slow ones (5) - pale blue
+          draw_flake((int)sn_xf[i], (int)sn_yf[i],
+                     sn_vy[i] > 5 ? Color(255, 255, 255) : Color(176, 196, 222));
+        }
+      }
+
+      if (raining) {
+        // Drops: motion by elapsed time (px/s), same dt scheme as snow.
+        // The tilt from vertical is set by RAIN_SLANT: 0 - strictly vertical rain,
+        // negative - leans left, positive - leans right.
+        // A constant for now; later it will be tied to wind speed from HA.
+        const float RAIN_SLANT = -0.18f;
+        static float rn_x[30], rn_y[30], rn_vx[30], rn_vy[30];
+        static bool rn_init = false;
+        static uint32_t rn_last_ms = 0;
+        if (!rn_init) {
+          for (int i = 0; i < 30; i++) {
+            rn_x[i] = random(4, 232);
+            rn_y[i] = 62 + random(0, 114);
+            rn_vy[i] = (i < 6) ? 90.0f : 60.0f;   // foreground falls faster
+            rn_vx[i] = rn_vy[i] * RAIN_SLANT;
+          }
+          rn_init = true; rn_last_ms = millis();
+        }
+        float dt = (millis() - rn_last_ms) / 1000.0f;
+        if (dt > 1.0f) dt = 0.05f;  // guard against a jump after idle time
+        rn_last_ms = millis();
+        Color rc = is_day ? Color(200, 230, 255) : Color(100, 140, 200);
+        int n_r = 10 + (int)(mm * 6); if (n_r > 30) n_r = 30; if (n_r < 8) n_r = 8;
+        for (int i = 0; i < n_r; i++) {
+          rn_x[i] += rn_vx[i] * dt;
+          rn_y[i] += rn_vy[i] * dt;
+          // Wrap the drop across the left (4) and right (232) edge: symmetric, +/-228
+          if (rn_x[i] < 4) rn_x[i] += 228; else if (rn_x[i] > 232) rn_x[i] -= 228;
+          if (rn_y[i] > 176) { rn_y[i] = 62 + random(0, 12); rn_x[i] = random(4, 232); }
+          int ln = 6 + (rn_vy[i] > 75 ? 4 : 0);  // foreground drops get a longer streak
+          it.line((int)rn_x[i], (int)rn_y[i],
+                  (int)(rn_x[i] + rn_vx[i] / rn_vy[i] * ln), (int)(rn_y[i] + ln), rc);
+        }
+      }
+
+      // ---- Temperature (top right corner) ----
+      if (id(weather_temp).has_state() && !isnan(id(weather_temp).state)) {
+        int temp_int = (int)roundf(id(weather_temp).state);
+        Color temp_c = Color(240, 246, 255);
+        if (temp_int <= -15) temp_c = Color(110, 190, 255);
+        else if (temp_int < 0) temp_c = Color(175, 225, 255);
+        else if (temp_int >= 25) temp_c = Color(255, 140, 90);
+        else if (temp_int >= 18) temp_c = Color(255, 225, 140);
+        // Outline, like the HTML original (strokeText 2px): four shadows in a
+        // cross pattern, then the fill on top
+        Color c_out(10, 15, 25);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%+d\xC2\xB0" "C", temp_int);
+        static const int8_t offs[4][2] = {{2,0},{-2,0},{0,2},{0,-2}};
+        for (int k = 0; k < 4; k++)
+          it.printf(153 + offs[k][0], 27 + offs[k][1], id(font_temp_small), c_out, TextAlign::BASELINE_LEFT, "%s", buf);
+        it.printf(153, 27, id(font_temp_small), temp_c, TextAlign::BASELINE_LEFT, "%s", buf);
+      }
+
+      // ---- Analog clock: dial in the centre, triangular hands ----
+      if (tv) {
+        const float cx = 120, cy = 120, dialR = 92;
+        // Dial colour contrasts with the sky: dark on light skies, light in darkness
+        int sky_lum = (sky_color.red * 77 + sky_color.green * 150 + sky_color.blue * 29) >> 8;
+        Color c_dial, c_tickH, c_tickM;
+        if (sky_lum > 90) {
+          c_dial  = Color(30, 42, 66);    // day/sunset: dark steel on blue and orange
+          c_tickH = Color(45, 60, 92);
+          c_tickM = Color(70, 90, 122);
+        } else {
+          c_dial  = Color(224, 232, 255); // night: light lines
+          c_tickH = Color(200, 214, 255);
+          c_tickM = Color(143, 163, 212);
+        }
+        Color c_handH(229, 57, 53), c_handM(255, 82, 82), c_handS(255, 193, 7);
+        Color c_ctr(183, 28, 28), c_ctrS(255, 205, 210);
+
+        it.circle((int)cx, (int)cy, (int)dialR, c_dial);
+        // Ticks: a coordinate table computed once on the first frame
+        static int16_t tk_x1[60], tk_y1[60], tk_x2[60], tk_y2[60];
+        static bool tk_ready = false;
+        if (!tk_ready) {
+          for (int i = 0; i < 60; i++) {
+            float ang = i * (2.0f * M_PI / 60.0f) - M_PI / 2;
+            int len = (i % 5 == 0) ? 9 : 4;  // 9 px hour ticks, 4 px minute ticks
+            tk_x1[i] = (int16_t)roundf(cx + cosf(ang) * dialR);
+            tk_y1[i] = (int16_t)roundf(cy + sinf(ang) * dialR);
+            tk_x2[i] = (int16_t)roundf(cx + cosf(ang) * (dialR - len));
+            tk_y2[i] = (int16_t)roundf(cy + sinf(ang) * (dialR - len));
+          }
+          tk_ready = true;
+        }
+        for (int i = 0; i < 60; i++)
+          it.line(tk_x1[i], tk_y1[i], tk_x2[i], tk_y2[i], (i % 5 == 0) ? c_tickH : c_tickM);
+
+        // Hour numbers: 12 values on a radius 16 px inside the ticks
+        const int r_txt = (int)dialR - 16;
+        for (int h = 1; h <= 12; h++) {
+          float ang = h * (2.0f * M_PI / 12.0f) - M_PI / 2;
+          int tx = (int)roundf(cx + cosf(ang) * r_txt);
+          int ty = (int)roundf(cy + sinf(ang) * r_txt);
+          it.printf(tx, ty, id(font_date), c_tickH, TextAlign::CENTER, "%d", h);
+        }
+
+        // Hand = narrow triangle: a pointy tip, the base slightly past the centre
+        auto hand = [&](float ang, float len, float half, float back, Color col) {
+          float dx = cosf(ang), dy = sinf(ang), px = -dy, py = dx;
+          int tipX = (int)roundf(cx + dx * len), tipY = (int)roundf(cy + dy * len);
+          int bx = (int)roundf(cx - dx * back), by = (int)roundf(cy - dy * back);
+          it.filled_triangle(tipX, tipY,
+                             (int)roundf(bx + px * half), (int)roundf(by + py * half),
+                             (int)roundf(bx - px * half), (int)roundf(by - py * half), col);
+        };
+        // Hour hand - 8 px base, minute hand - 6 px; both step per minute
+        float hAng = ((lt.tm_hour % 12) + lt.tm_min / 60.0f) * (2.0f * M_PI / 12.0f) - M_PI / 2;
+        float mAng = lt.tm_min * (2.0f * M_PI / 60.0f) - M_PI / 2;
+        hand(hAng, 48, 4, 3, c_handH);
+        hand(mAng, 73, 3, 3, c_handM);
+        // Second hand - thin, with a tail past the centre, above the minute hand, under the hub
+        float sAng = lt.tm_sec * (2.0f * M_PI / 60.0f) - M_PI / 2;
+        hand(sAng, 76, 1.5f, 4, c_handS);
+
+        // Hub: dark 5 px dot, light 2 px core
+        it.filled_circle((int)cx, (int)cy, 5, c_ctr);
+        it.filled_circle((int)cx, (int)cy, 2, c_ctrS);
+      }
+
+      // ---- Date bottom left: weekday - dd.mm (on the ground, contrast to its colour) ----
+      if (tv) {
+        // tm_wday: 0 = Sunday - matches the array order (Cyrillic SU,MO,TU,WE,TH,FR,SA)
+        static const char *days[7] = {"\xD0\x92\xD0\xA1", "\xD0\x9F\xD0\x9D", "\xD0\x92\xD0\xA2", "\xD0\xA1\xD0\xA0", "\xD0\xA7\xD0\xA2", "\xD0\x9F\xD0\xA2", "\xD0\xA1\xD0\x91"};
+        int gl = (ground_color.red * 77 + ground_color.green * 150 + ground_color.blue * 29) >> 8;
+        Color dc = gl > 110 ? Color(30, 42, 66) : Color(240, 246, 255);
+        it.printf(8, 234, id(font_date), dc, TextAlign::BASELINE_LEFT, "%s \xE2\x80\xA2 %02d.%02d",
+                  days[lt.tm_wday], lt.tm_mday, lt.tm_mon + 1);
+      }
+
+      // ---- Link indicator: top left corner. Green - API connected,
+      // red - not. Drawn last, on top of the whole frame.
+      {
+        Color st_c = id(ha_online) ? Color(105, 240, 120) : Color(244, 67, 54);
+        it.circle(12, 12, 7, Color(20, 25, 30));   // dark outline: visible on any background
+        it.filled_circle(12, 12, 5, st_c);
+      }

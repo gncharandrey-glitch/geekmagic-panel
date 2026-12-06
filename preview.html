@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GeekMagic Weather Panel — Live Preview</title>
+<style>
+  :root { --bg:#15171c; --panel:#1e222b; --txt:#dfe4ee; --accent:#4fc3f7; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--txt);
+         font:14px/1.5 "Segoe UI", Roboto, Arial, sans-serif; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:#8b93a3; font-size:13px; margin-bottom:18px; }
+  .wrap { display:flex; flex-wrap:wrap; gap:28px; align-items:flex-start; }
+  .screen {
+    background:#000; padding:0; border:6px solid #2b2f3a; border-radius:12px;
+    box-shadow:0 8px 30px rgba(0,0,0,.55);
+  }
+  canvas {
+    display:block; width:480px; height:480px; max-width:88vw; max-height:88vw;
+    image-rendering: pixelated;  /* 1:1 device pixels, just scaled up */
+  }
+  .panel { background:var(--panel); border-radius:10px; padding:16px 18px; min-width:300px; }
+  .row { margin-bottom:12px; }
+  .row label { display:flex; justify-content:space-between; font-size:13px; color:#aab2c2; }
+  .row output { color:var(--accent); font-weight:600; }
+  input[type=range] { width:100%; margin-top:3px; }
+  select { width:100%; padding:5px; background:#2a2f3b; color:var(--txt); border:1px solid #3a4150; border-radius:6px; }
+  input[type=date] { width:100%; padding:4px; background:#2a2f3b; color:var(--txt); border:1px solid #3a4150; border-radius:6px; color-scheme: dark; font: inherit; }
+  .chk { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:13px; color:#aab2c2; }
+  .note { font-size:12px; color:#7d8595; margin-top:14px; max-width:340px; }
+  kbd { background:#2a2f3b; padding:1px 5px; border-radius:4px; font-size:12px; }
+</style>
+</head>
+<body>
+<h1>GeekMagic Weather Panel — Live Preview</h1>
+<div class="sub">Pixel-exact browser emulation of the ESPHome render lambda (240×240, 1 canvas pixel = 1 device pixel, scaled up).</div>
+
+<div class="wrap">
+  <div class="screen"><canvas id="scr" width="240" height="240"></canvas></div>
+
+  <div class="panel">
+    <div class="row"><label>Hour <output id="o_h">12</output></label>
+      <input type="range" id="s_h" min="0" max="23" value="12"></div>
+    <div class="row"><label>Minute <output id="o_m">53</output></label>
+      <input type="range" id="s_m" min="0" max="59" value="53"></div>
+    <div class="row"><label>Second <output id="o_s">0</output></label>
+      <input type="range" id="s_s" min="0" max="59" value="0"></div>
+    <div class="row"><label>Date</label>
+      <input type="date" id="dp" value="2026-12-06"></div>
+    <div class="row"><label>Weather condition</label>
+      <select id="wc">
+        <option value="sunny" selected>sunny</option>
+        <option value="clear-night">clear-night</option>
+        <option value="partlycloudy">partlycloudy</option>
+        <option value="cloudy">cloudy</option>
+        <option value="fog">fog</option>
+        <option value="rainy">rainy</option>
+        <option value="pouring">pouring</option>
+        <option value="snowy">snowy</option>
+        <option value="snowy-rainy">snowy-rainy</option>
+        <option value="hail">hail</option>
+        <option value="lightning">lightning</option>
+        <option value="lightning-rainy">lightning-rainy</option>
+        <option value="windy">windy</option>
+      </select></div>
+    <div class="row"><label>Cloud coverage, % <output id="o_cc">10</output></label>
+      <input type="range" id="s_cc" min="0" max="100" value="10"></div>
+    <div class="chk"><label><input type="checkbox" id="c_online" checked> API connected (green LED)</label></div>
+    <div class="note">
+      Sunrise/sunset fixed at 08:10 / 16:20 (winter defaults, same as the
+      firmware fallback). Solar elevation is derived from the time of day
+      (preview approximation) — the real device takes <kbd>sun.sun</kbd>
+      elevation from Home Assistant. Snow and rain are animated at real speed (px/s).
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+const TZ = 32400;                 // civil offset, seconds (UTC+9)
+const RISE = 8*3600 + 10*60;      // sunrise fallback, local seconds of day
+const SET  = 16*3600 + 20*60;     // sunset fallback
+
+const cv = document.getElementById('scr');
+const ctx = cv.getContext('2d');
+
+const $ = id => document.getElementById(id);
+['s_h','s_m','s_s','s_cc','wc','c_online','dp'].forEach(id =>
+  $(id).addEventListener('input', syncLabels));
+
+function syncLabels(){
+  $('o_h').textContent = $('s_h').value;
+  $('o_m').textContent = String($('s_m').value).padStart(2,'0');
+  $('o_s').textContent = String($('s_s').value).padStart(2,'0');
+  $('o_cc').textContent = $('s_cc').value;
+}
+
+// ---- colour helpers (mirror of mixc) ----
+const mixc = (a,b,t) => {
+  if (t<0) t=0; if (t>1) t=1;
+  return [a[0]+(b[0]-a[0])*t|0, a[1]+(b[1]-a[1])*t|0, a[2]+(b[2]-a[2])*t|0];
+};
+const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+
+// ---- drawing primitives (mirror of ESPHome display API, 1px lines) ----
+function fillRect(x,y,w,h,c){ ctx.fillStyle=rgb(c); ctx.fillRect(x,y,w,h); }
+function fillCircle(cx,cy,r,c){ ctx.fillStyle=rgb(c); ctx.beginPath(); ctx.arc(cx+.5,cy+.5,r,0,Math.PI*2); ctx.fill(); }
+function strokeCircle(cx,cy,r,c){ ctx.strokeStyle=rgb(c); ctx.lineWidth=1; ctx.beginPath(); ctx.arc(cx+.5,cy+.5,r+.5,0,Math.PI*2); ctx.stroke(); }
+function line(x1,y1,x2,y2,c){ ctx.strokeStyle=rgb(c); ctx.lineWidth=1; ctx.beginPath();
+  ctx.moveTo(x1+.5,y1+.5); ctx.lineTo(x2+.5,y2+.5); ctx.stroke(); }
+function filledTriangle(x1,y1,x2,y2,x3,y3,c){ ctx.fillStyle=rgb(c); ctx.beginPath();
+  ctx.moveTo(x1+.5,y1+.5); ctx.lineTo(x2+.5,y2+.5); ctx.lineTo(x3+.5,y3+.5); ctx.closePath(); ctx.fill(); }
+function printf(x,y,size,bold,color,align,text){
+  ctx.font = `${bold?'bold ':''}${size}px Roboto, "Segoe UI", Arial, sans-serif`;
+  ctx.textAlign = align;
+  // ESPHome TextAlign::CENTER centers BOTH axes at the anchor point,
+  // so centered text needs canvas 'middle' baseline; BASELINE_LEFT matches
+  // the canvas 'alphabetic' baseline and is used for temp / date.
+  ctx.textBaseline = (align === 'center') ? 'middle' : 'alphabetic';
+  ctx.fillStyle = rgb(color); ctx.fillText(text, x, y);
+}
+
+// ---- snowflake mask 7x7 (mirror of FLAKE) ----
+const FLAKE = [
+ [0,0,0,1,0,0,0],
+ [0,1,0,1,0,1,0],
+ [0,0,1,1,1,0,0],
+ [1,1,1,0,1,1,1],
+ [0,0,1,1,1,0,0],
+ [0,1,0,1,0,1,0],
+ [0,0,0,1,0,0,0]];
+function drawFlake(cx,cy,col){
+  for (let fr=0; fr<7; fr++) for (let fc=0; fc<7; fc++)
+    if (FLAKE[fr][fc]) fillRect(cx-3+fc, cy-3+fr, 1, 1, col);
+}
+
+// ---- animation state (mirror of static variables) ----
+const rnd = (a,b) => a + Math.floor(Math.random()*(b-a));
+let sn=null, snLast=0, rn=null, rnLast=0;
+function initSnow(){
+  sn = {x:[],y:[],vx:[],vy:[]};
+  for (let i=0;i<26;i++){
+    sn.x.push(rnd(2,236)); sn.y.push(60+rnd(0,116));
+    sn.vy.push(i<6 ? 10 : 5);
+    sn.vx.push((Math.random()<.5?1:-1)*(4+rnd(0,8)));
+  }
+  snLast = performance.now();
+}
+function initRain(){
+  rn = {x:[],y:[],vx:[],vy:[]};
+  for (let i=0;i<30;i++){
+    rn.x.push(rnd(4,232)); rn.y.push(62+rnd(0,114));
+    rn.vy.push(i<6 ? 90 : 60);
+    rn.vx.push(rn.vy[i]*-0.18);          // RAIN_SLANT = -0.18
+  }
+  rnLast = performance.now();
+}
+
+// ---- weather condition -> precip flags & intensity (mirror) ----
+function precipOf(wc){
+  if (wc==='snowy')            return {snow:true, mm:0.5};
+  if (wc==='snowy-rainy')      return {snow:true, mm:1.0};
+  if (wc==='rainy')            return {snow:false, rain:true, mm:0.7};
+  if (wc==='pouring')          return {snow:false, rain:true, mm:8.0};
+  if (wc==='hail')             return {snow:false, rain:true, mm:5.0};
+  if (wc==='lightning' || wc==='lightning-rainy') return {snow:false, rain:true, mm:4.0};
+  return {mm:0};
+}
+
+// ---- main frame: mirrors the display lambda step by step ----
+function draw(nowMs){
+  // ---- inputs ----
+  const h = +$('s_h').value, m = +$('s_m').value, sec = +$('s_s').value;
+  // date from the calendar picker (real calendar year for the weekday)
+  const [dy, dm, dd] = $('dp').value.split('-').map(Number);
+  const month = dm, day = dd;
+  const wc = $('wc').value;
+  const cover = +$('s_cc').value;
+  const online = $('c_online').checked;
+  // seconds-of-day (local, = UTC + tz_off)
+  const nowSod = h*3600 + m*60 + sec;
+
+  // ---- day/night by the sunrise-sunset window ----
+  const isDay = RISE < SET ? (nowSod >= RISE && nowSod < SET)
+                           : (nowSod >= RISE || nowSod < SET);
+
+  // ---- elevation: auto model for preview (device takes it from HA) ----
+  let elev;
+  if (isDay) {
+    const pd = (nowSod - RISE) / (SET - RISE);
+    elev = Math.sin(Math.PI * Math.min(1, Math.max(0, pd))) * 22;
+  } else {
+    let nStart = SET, nEnd = RISE;
+    if (nowSod >= SET) { if (RISE <= nowSod) nEnd += 86400; }
+    else nStart -= 86400;
+    const pn = (nowSod - nStart) / (nEnd - nStart);
+    elev = -Math.sin(Math.PI * Math.min(1, Math.max(0, pn))) * 30 - 2;
+  }
+
+  // ---- arc progress of the luminary ----
+  const H = 110, MARGIN = 30;
+  let p = 0.5;
+  if (isDay) {
+    let dur = SET - RISE; if (dur<=0) dur += 86400;
+    p = (nowSod - RISE) / dur;
+  } else {
+    let nStart = SET, nEnd = RISE;
+    if (nowSod >= SET) { if (RISE <= nowSod) nEnd += 86400; }
+    else nStart -= 86400;
+    let dur = nEnd - nStart; if (dur<=0) dur += 86400;
+    p = (nowSod - nStart) / dur;
+  }
+  p = Math.min(1, Math.max(0, p));
+
+  const lumRad = isDay ? 30 : 22;
+  const drop = lumRad + 2;
+  const lumX = MARGIN + Math.round(p * (240 - 2*MARGIN));
+  const lumY = 180 + drop - Math.round((H + drop) * Math.sin(p * Math.PI));
+
+  // ---- sky colour by elevation ----
+  const cDay=[91,168,217], cSunset=[255,140,50], cNight=[8,10,18];
+  let sky;
+  if (elev >= 10) sky = cDay;
+  else if (elev >= 0) sky = mixc(cSunset, cDay, elev/10);
+  else sky = mixc(cSunset, cNight, Math.min(1, -elev/18));
+
+  // ---- 1. sky ----
+  fillRect(0,0,240,240,sky);
+
+  // ---- precipitation ----
+  const pr = precipOf(wc);
+  const snowing = !!pr.snow, raining = !!pr.rain, mm = pr.mm;
+  const precip = snowing || raining;
+
+  // ---- stars ----
+  if (elev < -12 && !precip) {
+    for (let i=0;i<18;i++){
+      const sx = (i*43+17)%234, sy = 4 + (i*67+31)%150;
+      if (sy<178) fillRect(sx,sy,1,1,[215,225,255]);
+    }
+  }
+
+  // ---- 2. luminary ----
+  if (isDay) {
+    const r = lumRad;
+    fillCircle(lumX, lumY, r, [255,179,71]);
+    fillCircle(lumX, lumY, Math.round(r*0.7), [255,224,102]);
+    if (!precip) for (let a=0; a<8; a++){
+      const ang = a*Math.PI/4;
+      line(lumX + Math.round(Math.sin(ang)*(r+4)), lumY - Math.round(Math.cos(ang)*(r+4)),
+           lumX + Math.round(Math.sin(ang)*(r+11)), lumY - Math.round(Math.cos(ang)*(r+11)),
+           [255,179,71]);
+    }
+  } else {
+    const r = lumRad;
+    fillCircle(lumX, lumY, r, [230,232,240]);
+    fillCircle(lumX-7, lumY-5, 4, [176,184,200]);
+    fillCircle(lumX+6, lumY+2, 3, [176,184,200]);
+    fillCircle(lumX-2, lumY+8, 3, [176,184,200]);
+  }
+
+  // ---- 3. cloud ----
+  let coverEff = cover;
+  if (coverEff < 0) {
+    if (wc==='partlycloudy') coverEff = 40;
+    else if (wc==='cloudy') coverEff = 90;
+    else if (snowing || raining || wc==='fog') coverEff = 95;
+  }
+  if (coverEff >= 15) {
+    const clX = 75, clY = 55;
+    let cr = 16 + Math.round(coverEff*0.5); if (cr>66) cr = 66;
+    let cloudC = isDay ? [200,212,224] : [60,66,84];
+    if (precip) cloudC = mixc(cloudC, [56,60,72], Math.min(1, mm/8));
+    fillCircle(clX, clY, Math.round(cr*0.6), cloudC);
+    fillCircle(clX + Math.round(cr*0.7), clY - Math.round(cr*0.2), Math.round(cr*0.55), cloudC);
+    fillCircle(clX - Math.round(cr*0.7), clY - Math.round(cr*0.1), Math.round(cr*0.5), cloudC);
+    fillCircle(clX + Math.round(cr*0.3), clY - Math.round(cr*0.5), Math.round(cr*0.45), cloudC);
+  }
+
+  // ---- 4. ground (drawn after the luminary) ----
+  let ground;
+  if (month>=3 && month<=5) ground=[139,195,74];
+  else if (month>=6 && month<=8) ground=[76,175,80];
+  else if (month>=9 && month<=11) ground=[230,180,34];
+  else ground=[170,204,255];
+
+  let leaf;
+  if (month>=9 && month<=11) leaf=[212,140,44];
+  else if (month===12 || month<=2) leaf=[176,196,222];
+  else leaf=[46,125,50];
+
+  let darkK = 1;
+  if (elev < -6) darkK = 0.25;
+  else if (elev < 0) darkK = 0.25 + (1 + elev/6)*0.75;
+  ground = [ground[0]*darkK|0, ground[1]*darkK|0, ground[2]*darkK|0];
+  leaf   = [leaf[0]*darkK|0, leaf[1]*darkK|0, leaf[2]*darkK|0];
+
+  fillRect(0,180,240,60,ground);
+
+  // ---- 5. tree on the right ----
+  const treeX=230, treeH=71, treeW=50;
+  let trunkW = Math.round(treeW*0.18); if (trunkW<5) trunkW=5;
+  const trunkH = Math.round(treeH*0.45);
+  fillRect(treeX - (trunkW>>1), 180-trunkH, trunkW, trunkH, [107,76,43]);
+
+  const cy1 = 180 - trunkH - Math.round(treeH*0.2);
+  const cy2 = 180 - trunkH - Math.round(treeH*0.1);
+  const cy3 = 180 - trunkH - Math.round(treeH*0.45);
+  fillCircle(treeX, cy1, Math.round(treeW*0.5), leaf);
+  fillCircle(treeX - Math.round(treeW*0.4), cy2, Math.round(treeW*0.4), leaf);
+  fillCircle(treeX + Math.round(treeW*0.4), cy2, Math.round(treeW*0.4), leaf);
+  fillCircle(treeX, cy3, Math.round(treeW*0.45), leaf);
+
+  // ---- 5b. precipitation animation ----
+  if (snowing){
+    if (!sn) initSnow();
+    let dt = (nowMs - snLast)/1000; if (dt>1) dt = 0.05;
+    snLast = nowMs;
+    let n = Math.min(26, 10 + Math.round(mm*14));
+    for (let i=0;i<n;i++){
+      sn.x[i]+=sn.vx[i]*dt; sn.y[i]+=sn.vy[i]*dt;
+      if (sn.x[i]<-3) sn.x[i]=236; else if (sn.x[i]>236) sn.x[i]=-3;
+      if (sn.y[i]>176){ sn.y[i]=60+rnd(0,12); sn.x[i]=rnd(2,236); }
+      drawFlake(Math.round(sn.x[i]), Math.round(sn.y[i]),
+                sn.vy[i]>5 ? [255,255,255] : [176,196,222]);
+    }
+  }
+  if (raining){
+    if (!rn) initRain();
+    let dt = (nowMs - rnLast)/1000; if (dt>1) dt = 0.05;
+    rnLast = nowMs;
+    const rc = isDay ? [200,230,255] : [100,140,200];
+    let n = 10 + Math.round(mm*6); if (n>30) n=30; if (n<8) n=8;
+    for (let i=0;i<n;i++){
+      rn.x[i]+=rn.vx[i]*dt; rn.y[i]+=rn.vy[i]*dt;
+      if (rn.x[i]<4) rn.x[i]+=228; else if (rn.x[i]>232) rn.x[i]-=228;
+      if (rn.y[i]>176){ rn.y[i]=62+rnd(0,12); rn.x[i]=rnd(4,232); }
+      const ln = 6 + (rn.vy[i]>75 ? 4 : 0);
+      line(Math.round(rn.x[i]), Math.round(rn.y[i]),
+           Math.round(rn.x[i] + rn.vx[i]/rn.vy[i]*ln), Math.round(rn.y[i]+ln), rc);
+    }
+  }
+
+  // ---- temperature, top right ----
+  // (demo value; the real device takes it from the weather entity)
+  const tempInt = demoTemp(month);
+  const tempC = tempInt<=-15 ? [110,190,255]
+              : tempInt<0   ? [175,225,255]
+              : tempInt>=25 ? [255,140,90]
+              : tempInt>=18 ? [255,225,140] : [240,246,255];
+  const buf = (tempInt>=0?'+':'') + tempInt + '\u00B0C';
+  const offs = [[2,0],[-2,0],[0,2],[0,-2]];
+  for (const [ox,oy] of offs) printf(153+ox, 27+oy, 28, true, [10,15,25], 'left', buf);
+  printf(153, 27, 28, true, tempC, 'left', buf);
+
+  // ---- analog clock ----
+  {
+    const cx=120, cyy=120, dialR=92;
+    const skyLum = (sky[0]*77 + sky[1]*150 + sky[2]*29) >> 8;
+    let cDial,cTkH,cTkM;
+    if (skyLum > 90){ cDial=[30,42,66]; cTkH=[45,60,92]; cTkM=[70,90,122]; }
+    else            { cDial=[224,232,255]; cTkH=[200,214,255]; cTkM=[143,163,212]; }
+    const cHh=[229,57,53], cMm=[255,82,82], cSs=[255,193,7];
+
+    strokeCircle(cx, cyy, dialR, cDial);
+    for (let i=0;i<60;i++){
+      const ang = i*(2*Math.PI/60) - Math.PI/2;
+      const len = (i%5===0) ? 9 : 4;
+      line(cx + Math.round(Math.cos(ang)*dialR), cyy + Math.round(Math.sin(ang)*dialR),
+           cx + Math.round(Math.cos(ang)*(dialR-len)), cyy + Math.round(Math.sin(ang)*(dialR-len)),
+           i%5===0 ? cTkH : cTkM);
+    }
+    const rTxt = dialR - 16;
+    for (let hh=1; hh<=12; hh++){
+      const ang = hh*(2*Math.PI/12) - Math.PI/2;
+      printf(cx + Math.round(Math.cos(ang)*rTxt),
+             cyy + Math.round(Math.sin(ang)*rTxt),
+             25, false, cTkH, 'center', String(hh));
+    }
+    const hand = (ang,len,half,back,col) => {
+      const dx=Math.cos(ang), dy=Math.sin(ang), px=-dy, py=dx;
+      const tx = Math.round(cx+dx*len), ty = Math.round(cyy+dy*len);
+      const bx = Math.round(cx-dx*back), by = Math.round(cyy-dy*back);
+      filledTriangle(tx,ty, Math.round(bx+px*half),Math.round(by+py*half),
+                           Math.round(bx-px*half),Math.round(by-py*half), col);
+    };
+    const hAng = ((h%12) + m/60)*(2*Math.PI/12) - Math.PI/2;
+    const mAng = m*(2*Math.PI/60) - Math.PI/2;
+    hand(hAng, 48, 4, 3, cHh);
+    hand(mAng, 73, 3, 3, cMm);
+    hand(sec*(2*Math.PI/60) - Math.PI/2, 76, 1.5, 4, cSs);
+
+    fillCircle(cx, cyy, 5, [183,28,28]);
+    fillCircle(cx, cyy, 2, [255,205,210]);
+  }
+
+  // ---- date, bottom left ----
+  {
+    const days = ['ВС','ПН','ВТ','СР','ЧТ','ПТ','СБ'];   // 0 = Sunday, like tm_wday (matches device glyphs)
+    const gl = (ground[0]*77 + ground[1]*150 + ground[2]*29) >> 8;
+    const dc = gl>110 ? [30,42,66] : [240,246,255];
+    // weekday from the real calendar for the date chosen in the picker
+    const wd = new Date(dy, month-1, day).getDay();
+    printf(8, 234, 25, false, dc, 'left',
+           days[wd] + ' \u2022 ' + String(day).padStart(2,'0') + '.' + String(month).padStart(2,'0'));
+  }
+
+  // ---- link indicator, top left, last ----
+  strokeCircle(12,12,7,[20,25,30]);
+  fillCircle(12,12,5, online ? [105,240,120] : [244,67,54]);
+}
+
+// plausible demo temperature by season and hour
+function demoTemp(month){
+  const base = {1:-18,2:-15,3:-3,4:8,5:18,6:23,7:26,8:24,9:17,10:7,11:-5,12:-14}[month];
+  const diurnal = Math.sin((($('s_h').value + $('s_m').value/60) - 4)/24 * 2*Math.PI) * 5;
+  return Math.round(base + diurnal);
+}
+
+function loop(ms){ draw(ms); requestAnimationFrame(loop); }
+syncLabels();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
