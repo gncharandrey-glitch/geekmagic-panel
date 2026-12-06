@@ -21,6 +21,16 @@ world:
   bottom-left, and a **connection LED** top-left (green = Home Assistant API
   connected).
 
+## What it looks like
+
+**Day** — sun on its arc, blue sky, green field:
+
+![GeekMagic panel, day scene](day.jpg)
+
+**Night** — moon, dark dial, stars out:
+
+![GeekMagic panel, night scene](night.jpg)  
+
 ## Live preview
 
 **[Open the live preview](https://gncharandrey-glitch.github.io/geekmagic-panel/preview.html)** —
