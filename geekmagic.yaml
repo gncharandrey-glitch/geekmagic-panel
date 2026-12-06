@@ -11,6 +11,11 @@
 #
 # Tested with ESPHome 2026.8.x.
 # Open preview.html in a browser to see exactly what the screen will show.
+#
+# Timezone: fully automatic. The time platform takes the timezone from the
+# Home Assistant server together with the time, and the civil UTC offset is
+# derived every frame from the difference between local time and the UTC
+# epoch. Any timezone (and DST, where it exists) works out of the box.
 # ============================================================================
 
 esphome:
@@ -26,10 +31,9 @@ esp8266:
   board: esp12e
 
 substitutions:
-  # The only manual settings: your UTC offset in SECONDS and the weather
-  # entity id. HA always reports next_rising/next_setting in UTC, so the
-  # civil offset is applied in the render lambda, not by the time component.
-  utc_offset_sec: "32400"   # UTC+9 (example); remove DST complications: no DST in RU
+  # The only manual setting: the weather entity id. Wi-Fi credentials live in
+  # secrets.yaml. The UTC offset is NOT a setting any more: it is derived
+  # automatically from the local time HA sends (see the render lambda).
   weather_entity: "weather.forecast_home_assistant"
 
 api:
@@ -73,7 +77,8 @@ globals:
 time:
   - platform: homeassistant
     id: ha_time
-    timezone: "UTC0"   # now() is UTC; the civil offset is applied via utc_offset_sec
+    # No `timezone:` line: the platform receives the server's timezone
+    # together with the time, so now() is already LOCAL civil time.
     on_time_sync:
       then:
         - lambda: 'id(ha_online) = true;'
@@ -86,8 +91,10 @@ time:
 # --- Sun ---
 # Solar elevation comes from HA (sun.sun, attribute elevation); HA computes it
 # from ITS OWN configured location. The ESP never stores lat/lon.
-# next_rising/next_setting are ALWAYS returned in UTC, which is why the civil
-# offset is a constant (utc_offset_sec) instead of parsing the string suffix.
+# next_rising/next_setting are ALWAYS returned in UTC. Instead of a hardcoded
+# civil offset, the render lambda derives the current offset from the local
+# time itself and applies it to the parsed strings - so the panel follows any
+# timezone and any DST rules automatically.
 
 text_sensor:
   # Weather condition drives the rain/snow animation; a rare change -> redraw here
@@ -164,6 +171,16 @@ interval:
       - lambda: |-
           ESP_LOGD("monitor", "free_heap=%u uptime=%us",
                    ESP.getFreeHeap(), (unsigned)(millis() / 1000));
+          auto t = id(ha_time).now();
+          if (t.is_valid()) {
+            int utc_sod = (int)(((long long)t.timestamp % 86400 + 86400) % 86400);
+            int loc_sod = t.hour * 3600 + t.minute * 60 + t.second;
+            int tz = loc_sod - utc_sod;
+            if (tz <= -43200) tz += 86400; else if (tz > 43200) tz -= 86400;
+            ESP_LOGD("timecheck", "local=%02d:%02d:%02d tz=%+dh",
+                     t.hour, t.minute, t.second, tz / 3600);
+          }
+
   # 1 s tick, but ONLY when time is already synchronised: while the API is
   # not connected we do not burn the loop on redrawing an identical frame,
   # and the CPU stays free for Wi-Fi/API.
@@ -195,17 +212,24 @@ display:
       auto now = id(ha_time).now();
       bool tv = now.is_valid();
 
-      // ---- Civil time offset ----
-      // HA returns next_rising/next_setting ALWAYS in UTC (suffix "+00:00"/Z),
-      // regardless of the HA timezone. So the offset is our own constant:
-      const int tz_off = ${utc_offset_sec};
-
-      // Local date/time: epoch UTC + offset -> rebuild via gmtime
-      time_t le = tv ? (time_t)now.timestamp + tz_off : 0;
-      struct tm lt{};
-      if (tv) gmtime_r(&le, &lt);
-      int month = tv ? lt.tm_mon + 1 : 1;
-      int now_sod = tv ? (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec) : 43200;
+      // ---- Civil time offset: derived automatically, every frame ----
+      // now() carries LOCAL civil time (the timezone arrived from HA
+      // together with the time); now.timestamp is the UTC epoch. Their
+      // difference IS the current civil offset - including any DST in
+      // effect on the server, no matter where in the world the panel runs.
+      int tz_off = 0;
+      int now_sod = 43200;   // fallback: local noon
+      int month = 1;         // fallback: winter scene
+      if (tv) {
+        long long ts = (long long) now.timestamp;
+        int utc_sod = (int)(((ts % 86400) + 86400) % 86400);
+        int loc_sod = now.hour * 3600 + now.minute * 60 + now.second;
+        tz_off = loc_sod - utc_sod;
+        if (tz_off <= -43200) tz_off += 86400;
+        else if (tz_off > 43200) tz_off -= 86400;
+        now_sod = loc_sod;
+        month = now.month;
+      }
 
       // Parse the ISO sunrise/sunset string (UTC form: "...T..:..:..+00:00" or "...Z")
       // into local seconds of day: subtract the string offset (0 for UTC), add ours.
@@ -570,12 +594,12 @@ display:
                              (int)roundf(bx - px * half), (int)roundf(by - py * half), col);
         };
         // Hour hand - 8 px base, minute hand - 6 px; both step per minute
-        float hAng = ((lt.tm_hour % 12) + lt.tm_min / 60.0f) * (2.0f * M_PI / 12.0f) - M_PI / 2;
-        float mAng = lt.tm_min * (2.0f * M_PI / 60.0f) - M_PI / 2;
+        float hAng = ((now.hour % 12) + now.minute / 60.0f) * (2.0f * M_PI / 12.0f) - M_PI / 2;
+        float mAng = now.minute * (2.0f * M_PI / 60.0f) - M_PI / 2;
         hand(hAng, 48, 4, 3, c_handH);
         hand(mAng, 73, 3, 3, c_handM);
         // Second hand - thin, with a tail past the centre, above the minute hand, under the hub
-        float sAng = lt.tm_sec * (2.0f * M_PI / 60.0f) - M_PI / 2;
+        float sAng = now.second * (2.0f * M_PI / 60.0f) - M_PI / 2;
         hand(sAng, 76, 1.5f, 4, c_handS);
 
         // Hub: dark 5 px dot, light 2 px core
@@ -585,12 +609,13 @@ display:
 
       // ---- Date bottom left: weekday - dd.mm (on the ground, contrast to its colour) ----
       if (tv) {
-        // tm_wday: 0 = Sunday - matches the array order (Cyrillic SU,MO,TU,WE,TH,FR,SA)
+        // ESPHome day_of_week: 1 = Sunday - matches the array order
+        // (Cyrillic SU,MO,TU,WE,TH,FR,SA)
         static const char *days[7] = {"\xD0\x92\xD0\xA1", "\xD0\x9F\xD0\x9D", "\xD0\x92\xD0\xA2", "\xD0\xA1\xD0\xA0", "\xD0\xA7\xD0\xA2", "\xD0\x9F\xD0\xA2", "\xD0\xA1\xD0\x91"};
         int gl = (ground_color.red * 77 + ground_color.green * 150 + ground_color.blue * 29) >> 8;
         Color dc = gl > 110 ? Color(30, 42, 66) : Color(240, 246, 255);
         it.printf(8, 234, id(font_date), dc, TextAlign::BASELINE_LEFT, "%s \xE2\x80\xA2 %02d.%02d",
-                  days[lt.tm_wday], lt.tm_mday, lt.tm_mon + 1);
+                  days[now.day_of_week - 1], now.day_of_month, now.month);
       }
 
       // ---- Link indicator: top left corner. Green - API connected,
